@@ -38,6 +38,7 @@ Snes* snes_init(void) {
   snes->input1 = input_init(snes);
   snes->input2 = input_init(snes);
   snes->palTiming = false;
+  snes->overclockLines = 0;
   return snes;
 }
 
@@ -89,13 +90,16 @@ void snes_reset(Snes* snes, bool hard) {
   snes->fastMem = false;
   snes->openBus = 0;
   snes->nextHoriEvent = 16;
+  snes->overclockLeft = 0;
+  snes->inOverclock = false;
+  snes->overclockCycles = 0;
   build_accesstime(snes, false);
 }
 
 void snes_handleState(Snes* snes, StateHandler* sh) {
   sh_handleBools(sh,
     &snes->palTiming, &snes->hIrqEnabled, &snes->vIrqEnabled, &snes->nmiEnabled, &snes->inNmi, &snes->irqCondition,
-    &snes->inIrq, &snes->inVblank, &snes->autoJoyRead, &snes->ppuLatch, &snes->fastMem, NULL
+    &snes->inIrq, &snes->inVblank, &snes->autoJoyRead, &snes->ppuLatch, &snes->fastMem, &snes->inOverclock, NULL
   );
   sh_handleBytes(sh, &snes->multiplyA, &snes->openBus, NULL);
   sh_handleWords(sh,
@@ -103,8 +107,8 @@ void snes_handleState(Snes* snes, StateHandler* sh) {
     &snes->portAutoRead[0], &snes->portAutoRead[1], &snes->portAutoRead[2], &snes->portAutoRead[3],
     &snes->autoJoyTimer, &snes->multiplyResult, &snes->divideA, &snes->divideResult, NULL
   );
-  sh_handleInts(sh, &snes->hvTimer, &snes->ramAdr, &snes->frames, &snes->nextHoriEvent, NULL);
-  sh_handleLongLongs(sh, &snes->cycles, &snes->syncCycle, NULL);
+  sh_handleInts(sh, &snes->hvTimer, &snes->ramAdr, &snes->frames, &snes->nextHoriEvent, &snes->overclockLeft, NULL);
+  sh_handleLongLongs(sh, &snes->cycles, &snes->syncCycle, &snes->overclockCycles, NULL);
   sh_handleByteArray(sh, snes->ram, 0x20000);
   // components
   cpu_handleState(snes->cpu, sh);
@@ -124,6 +128,10 @@ void snes_runFrame(Snes* snes) {
   while(!snes->inVblank && frame == snes->frames) {
     cpu_runOpcode(snes->cpu);
   }
+}
+
+void snes_setOverclock(Snes* snes, int lines) {
+  snes->overclockLines = lines < 0 ? 0 : lines;
 }
 
 void snes_runCycles(Snes* snes, int cycles) {
@@ -149,6 +157,7 @@ void snes_syncCycles(Snes* snes, bool start, int syncCycles) {
 
 static void snes_runCycle(Snes* snes) {
   snes->cycles += 2;
+  if(snes->inOverclock) snes->overclockCycles += 2;
   if ((snes->hPos & 2) == 0) {
     // check for h/v timer irq's every 4 cycles
     if (snes->hvTimer > 0) {
@@ -159,6 +168,7 @@ static void snes_runCycle(Snes* snes) {
       }
     }
     const bool condition = (
+      !snes->inOverclock &&
       (snes->vIrqEnabled || snes->hIrqEnabled) &&
       (snes->vPos == snes->vTimer || !snes->vIrqEnabled) &&
       (snes->hPos == snes->hTimer || !snes->hIrqEnabled)
@@ -181,10 +191,10 @@ static void snes_runCycle(Snes* snes) {
       case 512: {
         snes->nextHoriEvent = 1104;
         // render the line halfway of the screen for better compatibility
-        if(!snes->inVblank && snes->vPos > 0) ppu_runLine(snes->ppu, snes->vPos);
+        if(!snes->inVblank && !snes->inOverclock && snes->vPos > 0) ppu_runLine(snes->ppu, snes->vPos);
       } break;
       case 1104: {
-        if(!snes->inVblank) snes->dma->hdmaRunRequested = true;
+        if(!snes->inVblank && !snes->inOverclock) snes->dma->hdmaRunRequested = true;
         if(!snes->palTiming) {
           // line 240 of odd frame with no interlace is 4 cycles shorter
           // if((snes->hPos == 1360 && snes->vPos == 240 && !ppu_evenFrame() && !ppu_frameInterlace()) || snes->hPos == 1364) {
@@ -201,36 +211,50 @@ static void snes_runCycle(Snes* snes) {
         snes->nextHoriEvent = 16;
 
         snes->hPos = 0;
-        snes->vPos++;
-        if(!snes->palTiming) {
-          // even interlace frame is 263 lines
-          if((snes->vPos == 262 && (!snes->ppu->frameInterlace || !snes->ppu->evenFrame)) || snes->vPos == 263) {
-            if (snes->cart->type == 4) cx4_run();
-            snes->vPos = 0;
-            snes->frames++;
-          }
-	    } else {
-          // even interlace frame is 313 lines
-          if((snes->vPos == 312 && (!snes->ppu->frameInterlace || !snes->ppu->evenFrame)) || snes->vPos == 313) {
-            if (snes->cart->type == 4) cx4_run();
-            snes->vPos = 0;
-            snes->frames++;
-          }
-        }
-
-        // end of hblank, do most vPos-tests
         bool startingVblank = false;
-        if(snes->vPos == 0) {
-          // end of vblank
-          snes->inVblank = false;
-          snes->inNmi = false;
-          ppu_handleFrameStart(snes->ppu);
-        } else if(snes->vPos == 225) {
-          // ask the ppu if we start vblank now or at vPos 240 (overscan)
-          startingVblank = !ppu_checkOverscan(snes->ppu);
-        } else if(snes->vPos == 240){
-          // if we are not yet in vblank, we had an overscan frame, set startingVblank
-          if(!snes->inVblank) startingVblank = true;
+        if(snes->inOverclock) {
+          // an overclock line ends: the same vPos again, vblank after the last one
+          snes->overclockLeft--;
+          if(snes->overclockLeft > 0) break;
+          snes->inOverclock = false;
+          startingVblank = true;
+        } else {
+          snes->vPos++;
+          if(!snes->palTiming) {
+            // even interlace frame is 263 lines
+            if((snes->vPos == 262 && (!snes->ppu->frameInterlace || !snes->ppu->evenFrame)) || snes->vPos == 263) {
+              if (snes->cart->type == 4) cx4_run();
+              snes->vPos = 0;
+              snes->frames++;
+            }
+	      } else {
+            // even interlace frame is 313 lines
+            if((snes->vPos == 312 && (!snes->ppu->frameInterlace || !snes->ppu->evenFrame)) || snes->vPos == 313) {
+              if (snes->cart->type == 4) cx4_run();
+              snes->vPos = 0;
+              snes->frames++;
+            }
+          }
+
+          // end of hblank, do most vPos-tests
+          if(snes->vPos == 0) {
+            // end of vblank
+            snes->inVblank = false;
+            snes->inNmi = false;
+            ppu_handleFrameStart(snes->ppu);
+          } else if(snes->vPos == 225) {
+            // ask the ppu if we start vblank now or at vPos 240 (overscan)
+            startingVblank = !ppu_checkOverscan(snes->ppu);
+          } else if(snes->vPos == 240){
+            // if we are not yet in vblank, we had an overscan frame, set startingVblank
+            if(!snes->inVblank) startingVblank = true;
+          }
+          if(startingVblank && snes->overclockLines > 0) {
+            // the overclock's lines first (snes_setOverclock), vblank after them
+            snes->inOverclock = true;
+            snes->overclockLeft = snes->overclockLines;
+            startingVblank = false;
+          }
         }
         if(startingVblank) {
           // catch up the apu at end of emulated frame (we end frame @ start of vblank)
@@ -553,6 +577,7 @@ static void build_accesstime(Snes* snes, bool recalc) {
 
 static void free_accesstime() {
   free(access_time);
+  access_time = NULL; // a console powered on again builds it anew
 }
 
 uint8_t snes_read(Snes* snes, uint32_t adr) {

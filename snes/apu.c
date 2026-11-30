@@ -97,7 +97,8 @@ void apu_handleState(Apu* apu, StateHandler* sh) {
 }
 
 void apu_runCycles(Apu* apu) {
-  uint64_t sync_to = (uint64_t)apu->snes->cycles * (apu->snes->palTiming ? apuCyclesPerMasterPal : apuCyclesPerMaster);
+  // the overclock's lines (snes_setOverclock) are not the apu's time: music keeps its tempo
+  uint64_t sync_to = (uint64_t)(apu->snes->cycles - apu->snes->overclockCycles) * (apu->snes->palTiming ? apuCyclesPerMasterPal : apuCyclesPerMaster);
 
   while (apu->cycles < sync_to) {
     spc_runOpcode(apu->spc);

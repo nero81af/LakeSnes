@@ -61,6 +61,11 @@ struct Snes {
   // misc
   bool fastMem;
   uint8_t openBus;
+  // overclock (snes_setOverclock): extra lines before vblank where only the cpu runs
+  int overclockLines;
+  int overclockLeft;
+  bool inOverclock;
+  uint64_t overclockCycles; // master cycles spent in them, kept from the apu's sync
 };
 
 Snes* snes_init(void);
@@ -68,6 +73,8 @@ void snes_free(Snes* snes);
 void snes_reset(Snes* snes, bool hard);
 void snes_handleState(Snes* snes, StateHandler* sh);
 void snes_runFrame(Snes* snes);
+// extra lines per frame before vblank (and nmi) where the cpu runs and nothing else: the ppu draws no line, no hdma, no h/v irq, the apu does not count them (0 = off)
+void snes_setOverclock(Snes* snes, int lines);
 // used by dma, cpu
 void snes_runCycles(Snes* snes, int cycles);
 void snes_syncCycles(Snes* snes, bool start, int syncCycles);
